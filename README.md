@@ -143,6 +143,10 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
 
 ## Setup
 
+On Windows, follow the step-by-step guide (Portuguese) in
+[docs/INSTALACAO-WINDOWS.md](docs/INSTALACAO-WINDOWS.md): venv, debug port, a desktop shortcut
+(`scripts/criar-atalho.ps1`), and registration in OpenCode and Claude Code with safe permissions.
+
 1. Start Termius with a debug port (see [SECURITY.md](SECURITY.md) first):
 
    macOS:

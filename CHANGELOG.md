@@ -16,6 +16,10 @@
   xterm leaves `isWrapped` false; `run_command` keeps an output line glued to the fresh prompt.
 - `tests/smoke_live.py` takes a shell argument (`posix` / `powershell`) and checks that the
   line-clear key works.
+- `docs/INSTALACAO-WINDOWS.md`: Windows installation guide (Portuguese) covering the venv, choosing
+  the debug port, the desktop shortcut, and OpenCode / Claude Code registration with permissions.
+- `scripts/criar-atalho.ps1`: creates a desktop shortcut that restarts Termius with the debug port
+  (`-Porta`, `-Nome`, `-Destino`, `-Force`; refuses to overwrite by default).
 
 ### Fixed
 - When the echo never settles, `run_command` clears the line with Esc at a PowerShell prompt
