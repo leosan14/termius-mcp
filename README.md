@@ -11,8 +11,9 @@ An MCP server that lets an AI agent work in the terminal tabs you **already have
 > **Read [SECURITY.md](SECURITY.md) before using this.** It requires Termius to run with a
 > debug port open, which exposes your decrypted vault to every process on the machine while it is open.
 
-Verified against Termius 10.1.3 (Electron 43.5.1) on macOS. It relies on Termius internals that
-are not a public API, so a Termius update can break it.
+Verified against Termius 10.1.3 (Electron 43.5.1) on macOS and Termius 10.4.1 (Electron 43.8.1)
+on Windows 11 (local tab: Windows PowerShell 5.1). It relies on Termius internals that are not a
+public API, so a Termius update can break it.
 
 ## What kind of MCP is this?
 
@@ -91,13 +92,15 @@ call and **nothing is typed**.
    caller waits up to 5 s, then is refused rather than queued behind a long command.
 4. **Claim.** The tab must be claimed by this session.
 5. **Prompt check** (`run_command` only). The cursor must sit right after a prompt symbol and a
-   space (`$ `, `% `, `# `, `> `, `❯ ` or the oh-my-zsh default) with nothing to its right, and
+   space (`$ `, `% `, `# `, `> `, `❯ `, the oh-my-zsh default, or PowerShell's `PS C:\...> `) with nothing to its right, and
    the screen must stay unchanged for 0.3 s. If a command is still running, text is already
    typed, or a program is drawing (`Downloading... 45%`), the call is refused: keystrokes would
    otherwise land in the running program's stdin and be executed later at an unpredictable moment.
    The same cursor check decides when a command has finished.
 6. **Echo check** (`run_command` only). The command is typed first and sent with Enter only
-   after the echo has stopped changing; if it never settles, the line is cleared (ctrl-u) and nothing runs.
+   after the echo has stopped changing; if it never settles, the line is cleared (ctrl-u, or Esc
+   at a PowerShell prompt) and nothing runs. If the line cannot be verified as cleared, the
+   error says so and Enter is still never sent.
 
 ### Claims
 
@@ -124,7 +127,7 @@ others are invisible, and a name like `web-1` could exist in two windows. So:
 | More than one main window | `claim_terminal`, `run_command`, `send_key`, `send_text` are refused with `Nothing was sent.`, even for a tab that was claimed earlier |
 | More than one main window, read tools | `read_terminal` and `list_terminal_sessions` still work and append a `WARNING:` that the view is partial |
 | Window choice | The window with the lexicographically smallest target URL, so repeated calls hit the same one |
-| Settings window, Termius background process, other Electron apps on the port | Ignored and not counted; only targets under `file:///Applications/Termius.app/` with `type=primary` are used |
+| Settings window, Termius background process, other Electron apps on the port | Ignored and not counted; only targets under Termius' own install path (`file:///Applications/Termius.app/` on macOS; `%LOCALAPPDATA%\Programs\Termius\resources\app.asar` or `%ProgramFiles%\Termius\resources\app.asar` on Windows) with `type=primary` are used |
 | Tab ids | Session ids are unique across windows, so claims and locks (keyed by tab id) cannot collide |
 | Different agent sessions | Claims and locks live in a fixed directory shared by all server processes, independent of each session's `TMPDIR` |
 
@@ -142,10 +145,23 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
 
 1. Start Termius with a debug port (see [SECURITY.md](SECURITY.md) first):
 
+   macOS:
+
    ```bash
    osascript -e 'quit app "Termius"'; sleep 2
    open -na Termius --args --remote-debugging-port=9222
    ```
+
+   Windows (PowerShell):
+
+   ```powershell
+   Stop-Process -Name Termius -ErrorAction SilentlyContinue; Start-Sleep 2
+   & "$env:LOCALAPPDATA\Programs\Termius\Termius.exe" --remote-debugging-port=9222
+   ```
+
+   If the port is taken (Chrome with remote debugging enabled often holds 9222; check with
+   `Get-NetTCPConnection -LocalPort 9222`), pick another one, e.g. 9223, and set
+   `TERMIUS_CDP_PORT` to it in the MCP config below.
 
    Close it by quitting and starting Termius normally.
 
@@ -164,6 +180,11 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
    }
    ```
 
+   On Windows use a Windows path with escaped backslashes (`"D:\\dev\\termius-mcp\\server.py"`)
+   and add `"env": {"TERMIUS_CDP_PORT": "9223"}` if you did not use 9222. Without uv, a venv
+   works too: `python -m venv .venv`, `.venv\Scripts\pip install mcp==1.27.0 websockets==17.2`,
+   then `"command": "D:\\dev\\termius-mcp\\.venv\\Scripts\\python.exe", "args": ["D:\\dev\\termius-mcp\\server.py"]`.
+
    Auto-approve only the read tools. Leave `connect_host`, `claim_terminal`, `release_terminal`,
    `send_text`, `send_key` and `run_command` on manual approval so a human sees each command before it runs.
 
@@ -174,7 +195,8 @@ host, identity, SSH key, hardware key and known-host records do not appear in an
 | Variable | Default | Meaning |
 |---|---|---|
 | `TERMIUS_CDP_PORT` | `9222` | Debug port |
-| `TERMIUS_LOCK_DIR` | `/tmp/termius-mcp-locks-<uid>` | Claim and lock files; keep it identical for all agent sessions |
+| `TERMIUS_LOCK_DIR` | `/tmp/termius-mcp-locks-<uid>` (macOS), `%LOCALAPPDATA%\termius-mcp-locks` (Windows) | Claim and lock files; keep it identical for all agent sessions |
+| `TERMIUS_ORIGIN` | install path, see [Multiple windows](#multiple-windows) | URL prefix of Termius' pages, for an install in an unusual place (e.g. `file:///D:/Apps/Termius/resources/app.asar/`) |
 | `TERMIUS_LOCK_WAIT` | `5` | Seconds to wait for the per-tab call lock |
 | `TERMIUS_SETTLE` | `0.3` | Seconds the screen must stay unchanged before `run_command` types |
 | `TERMIUS_CLAIM_IDLE` | `900` | Seconds without an input call before a claim expires |
@@ -191,8 +213,12 @@ uv run --with pytest --with mcp==1.27.0 --with websockets==17.2 python -m pytest
 node --test tests/
 
 # Manual, against a real Termius; types echo commands into a LOCAL tab only
-uv run --script tests/smoke_live.py "Local Terminal"
+# (shell: posix by default, powershell by default on Windows)
+uv run --script tests/smoke_live.py "Local Terminal" [posix|powershell]
 ```
+
+On Windows the same commands work from PowerShell; set `$env:TERMIUS_CDP_PORT` first if Termius
+is not on 9222.
 
 | Suite | Covers |
 |---|---|
@@ -202,10 +228,22 @@ uv run --script tests/smoke_live.py "Local Terminal"
 | `tests/test_connect.py` | `connect_host`: reuses a tab this session opened itself (registry), never a human-opened tab, another session's tab or one claimed elsewhere, `list_terminal_sessions` shows who opened a tab, `new_tab` always opens, opens and claims only the new tab, unknown/duplicate labels and allow-list refused before anything opens, dry run opens nothing, several windows refused, no-new-tab / ambiguous tabs not claimed, a tab opened earlier by a human never taken |
 | `tests/test_multi_window.py` | Window counting and selection, input/claims refused with several windows, partial-view warning on reads |
 | `tests/bridge.test.js` | No secrets in `hosts`/`keychain`/`sessions`; pool lookup for unmounted tabs; no cross-tab delivery; wide-character row joining; cursor-position text for prompt detection; `connectHost` resolves a unique saved host, never opens a new window, never returns host data |
-| `tests/smoke_live.py` | End-to-end on a real local tab (12 checks, including a running progress line) |
+| `tests/smoke_live.py` | End-to-end on a real local tab (13 checks, including a running progress line); bash/zsh or PowerShell |
 
 Known limits that tests cannot remove (a REPL parked at `> ` looks like a prompt) are listed in
 [SECURITY.md](SECURITY.md#limits-that-remain).
+
+## Windows notes
+
+| Topic | Behaviour |
+|---|---|
+| Locks | `msvcrt.locking` instead of `flock`; also released by the OS when the holder dies |
+| Claim owner alive? | Checked with `OpenProcess`/`GetExitCodeProcess`. Never `os.kill(pid, 0)`, which on Windows terminates the process |
+| Lock directory | `%LOCALAPPDATA%\termius-mcp-locks`; mode bits are ignored on Windows, the user profile's ACL keeps it private |
+| Line wrapping in local tabs | ConPTY sends wrapped output as hard line breaks and Termius' xterm never sets `isWrapped`. The bridge rebuilds it for **local** tabs only: a row filled to the last column with a non-blank character (or ending in the blank cell a double-width character did not fit into) continues on the next row. An output line exactly as wide as the terminal is therefore joined to the next line; `run_command` splits a prompt glued that way back off. SSH tabs keep xterm's own wrap flags |
+| Clearing a typed line | Windows PowerShell's PSReadLine (Windows edit mode) has no ctrl-u; it types a literal `^U`. Use `send_key('esc')` there. `run_command` picks Esc by itself at a `PS ...>` prompt |
+| PowerShell prompt | `PS C:\path> ` passes the prompt check. `cmd.exe`'s `C:\path>` has no space after `>`, so `run_command` refuses it (safe, but unusable); use PowerShell, pwsh or WSL |
+| Emoji | Windows PowerShell 5.1 turns characters outside the BMP into `�`, in its own echo too; that is the shell, not this server. CJK works |
 
 ## How it works
 

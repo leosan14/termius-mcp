@@ -1,5 +1,4 @@
 """Tab claims (who may type) and per-tab call locks (one input call at a time)."""
-import fcntl
 import json
 import os
 import subprocess
@@ -13,6 +12,12 @@ from conftest import foreign_claim, run
 
 TAB = "aaaa1111-0000-0000-0000-000000000001"
 S = {"id": TAB, "name": "Local Terminal"}
+
+# Python snippet a helper process runs to take the same OS lock server.py uses.
+LOCK_SNIPPET = ("import os,msvcrt;fd=os.open({path!r},os.O_RDWR|os.O_CREAT);"
+                "msvcrt.locking(fd,msvcrt.LK_NBLCK,1)" if sys.platform == "win32" else
+                "import os,fcntl;fd=os.open({path!r},os.O_RDWR|os.O_CREAT);"
+                "fcntl.flock(fd,fcntl.LOCK_EX)")
 
 
 # ---- claims ---------------------------------------------------------------
@@ -75,6 +80,29 @@ def test_claim_path_cannot_escape_lock_dir(lockdir):
     assert p.parent == lockdir
 
 
+def test_alive_reports_running_and_exited_processes():
+    assert server._alive(os.getpid())
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    assert not server._alive(p.pid)
+
+
+def test_alive_check_does_not_kill_the_process():
+    """On Windows os.kill(pid, 0) is TerminateProcess; the liveness check must not be."""
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        assert server._alive(p.pid)
+        time.sleep(0.3)
+        assert p.poll() is None
+        assert server._alive(p.pid)
+    finally:
+        p.kill()
+        p.wait()
+
+
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="Windows ignores mode bits; LOCK_DIR sits under %LOCALAPPDATA%, "
+                           "private to the user by its ACL")
 def test_lock_dir_is_created_private(tmp_path, monkeypatch):
     fresh = tmp_path / "fresh"
     monkeypatch.setattr(server, "LOCK_DIR", fresh)
@@ -123,9 +151,8 @@ def test_different_tabs_do_not_block_each_other(lockdir):
 
 def test_lock_is_exclusive_across_processes(lockdir):
     holder = subprocess.Popen([sys.executable, "-c", (
-        "import fcntl,os,sys,time;"
-        f"fd=os.open({str(lockdir / (TAB + '.lock'))!r},os.O_RDWR|os.O_CREAT);"
-        "fcntl.flock(fd,fcntl.LOCK_EX);print('held',flush=True);time.sleep(30)")],
+        LOCK_SNIPPET.format(path=str(lockdir / (TAB + '.lock')))
+        + ";import time;print('held',flush=True);time.sleep(30)")],
         stdout=subprocess.PIPE, text=True)
     try:
         assert holder.stdout.readline().strip() == "held"
@@ -141,12 +168,11 @@ def test_lock_is_exclusive_across_processes(lockdir):
 
 
 def test_lock_survives_holder_crash(lockdir):
-    """flock is released by the kernel when the holder dies, so no stale lock file."""
+    """The OS releases the lock when the holder dies, so no stale lock file."""
     holder = subprocess.Popen([sys.executable, "-c", (
-        "import fcntl,os;"
-        f"fd=os.open({str(lockdir / (TAB + '.lock'))!r},os.O_RDWR|os.O_CREAT);"
-        "fcntl.flock(fd,fcntl.LOCK_EX);os._exit(0)")])
+        LOCK_SNIPPET.format(path=str(lockdir / (TAB + '.lock'))) + ";os._exit(0)")])
     holder.wait()
+    assert holder.returncode == 0
 
     async def go():
         async with server._tab_lock(S):

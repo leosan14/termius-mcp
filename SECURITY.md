@@ -10,7 +10,11 @@ This is a larger exposure than anything the agent itself can do.
 - Open it only when needed; quit and restart Termius normally afterwards.
 - Never add it to a login item, launch agent or shell alias.
 - The server binds nothing itself and only connects to `127.0.0.1:<port>`; it refuses any page
-  that is not `file:///Applications/Termius.app/` with `type=primary`.
+  that is not under Termius' install path (`file:///Applications/Termius.app/` on macOS,
+  `...\Programs\Termius\resources\app.asar` or `%ProgramFiles%\Termius\...` on Windows, or
+  `TERMIUS_ORIGIN`) with `type=primary`.
+- On Windows, Chrome with remote debugging enabled may already hold port 9222. Use another port
+  rather than closing Chrome's; two apps on one port cannot both listen.
 
 ## What this protects against
 
@@ -25,15 +29,20 @@ This is a larger exposure than anything the agent itself can do.
 | Typing when part of the tab list is invisible (several windows) | Input and claims refused; reads warn that the view is partial |
 | Multi-line paste executing several commands | `send_text` and `run_command` reject newlines |
 | Stale claim blocking a tab forever | Claim dies with its process, or after 15 idle minutes |
-| A crashed agent leaving a lock | Locks are `flock`s, released by the kernel when the process dies |
+| A crashed agent leaving a lock | Locks are `flock`s (`msvcrt.locking` on Windows), released by the OS when the process dies |
 | Unattended execution | Execute and input tools are not read-only; clients should require approval for them |
 
 ## Limits that remain
 
 - **Debug port.** See above. Not mitigated by this server.
 - **Same-user processes.** Claim and lock files are plain files owned by your user (directory mode
-  0700). Malware running as you can forge them, or skip this server and use the debug port directly.
-  They coordinate cooperating agents; they are not a security boundary.
+  0700; on Windows, the ACL of `%LOCALAPPDATA%`). Malware running as you can forge them, or skip
+  this server and use the debug port directly. They coordinate cooperating agents; they are not a
+  security boundary.
+- **Windows line wrapping is reconstructed.** In local tabs on Windows (ConPTY) the terminal does
+  not record which rows are wrapped, so the bridge guesses from filled rows (see README, Windows
+  notes). The guess affects what is *read* (an exact-width line is joined to the next one), not
+  where input goes. The prompt check still needs the cursor right after `symbol + space`.
 - **A human typing in Termius.** Claims and locks only serialise MCP callers. If you type into a
   claimed tab, your keystrokes mix with the agent's. The prompt check catches half-typed text,
   but not a command you submit at the same moment.

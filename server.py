@@ -6,7 +6,8 @@
 """Minimal MCP server that drives an already-open Termius session over CDP.
 
 Termius must run with its debug port open:
-    open -na Termius --args --remote-debugging-port=9222
+    macOS:    open -na Termius --args --remote-debugging-port=9222
+    Windows:  & "$env:LOCALAPPDATA\\Programs\\Termius\\Termius.exe" --remote-debugging-port=9222
 
 Output is filtered before it reaches the model: ANSI stripped, trailing
 whitespace and blank runs collapsed, long output capped. Host / keychain
@@ -17,12 +18,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
 import re
+import sys
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -31,9 +33,59 @@ import websockets
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
+WINDOWS = sys.platform == "win32"
+if WINDOWS:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+else:
+    import fcntl
+
 PORT = int(os.environ.get("TERMIUS_CDP_PORT", "9222"))
-TERMIUS_ORIGIN = "file:///Applications/Termius.app/"
-BRIDGE = (Path(__file__).parent / "bridge.js").read_text()
+
+
+def _file_url(win_path: str) -> str:
+    """file:// URL prefix for a Windows directory, encoded the way Chromium shows it
+    (C:\\Program Files\\x -> file:///C:/Program%20Files/x/)."""
+    p = win_path.replace("\\", "/").rstrip("/")
+    return "file:///" + urllib.parse.quote(p, safe="/:") + "/"
+
+
+def _termius_origins() -> tuple[str, ...]:
+    """URL prefixes of Termius' own pages. Anything else on the debug port (another
+    Electron app, a browser) is refused. TERMIUS_ORIGIN overrides for unusual installs."""
+    if os.environ.get("TERMIUS_ORIGIN"):
+        return (os.environ["TERMIUS_ORIGIN"],)
+    if WINDOWS:
+        roots = [Path(os.environ[v]) / sub / "Termius"
+                 for v, sub in (("LOCALAPPDATA", "Programs"), ("ProgramFiles", ""))
+                 if os.environ.get(v)]
+        return tuple(_file_url(str(r / "resources" / "app.asar")) for r in roots)
+    return ("file:///Applications/Termius.app/",)
+
+
+TERMIUS_ORIGINS = _termius_origins()
+TERMIUS_ORIGIN = TERMIUS_ORIGINS[0]
+
+
+def _is_termius_url(url: str) -> bool:
+    # Windows paths are case-insensitive (c:/ vs C:/, appdata vs AppData).
+    if WINDOWS:
+        url = url.lower()
+        return any(url.startswith(o.lower()) for o in TERMIUS_ORIGINS)
+    return url.startswith(TERMIUS_ORIGINS)
+
+
+def _start_hint() -> str:
+    if WINDOWS:
+        exe = Path(os.environ.get("LOCALAPPDATA", "%LOCALAPPDATA%")) / "Programs/Termius/Termius.exe"
+        return (f"Stop-Process -Name Termius; Start-Sleep 2; "
+                f"& \"{exe}\" --remote-debugging-port={PORT}")
+    return (f"osascript -e 'quit app \"Termius\"'; open -na Termius --args "
+            f"--remote-debugging-port={PORT}")
+
+
+BRIDGE = (Path(__file__).parent / "bridge.js").read_text(encoding="utf-8")
 BRIDGE_ID = hashlib.sha1(BRIDGE.encode()).hexdigest()[:12]
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[=>()][0-9A-Za-z]?")
@@ -41,6 +93,15 @@ PROMPT_TAIL = re.compile(r"[$#%>❯]\s*$")
 # oh-my-zsh robbyrussell ("➜  ~", "➜  repo git:(main) ✗"). Its prompt ends in a
 # directory name, so only a FULL-line match counts: anything typed after it breaks it.
 PROMPT_OMZ = re.compile(r"^➜ +\S+( git:\([^)]*\))?( ✗)?$")
+# Windows PowerShell / pwsh default prompt: "PS C:\Users\me>".
+PROMPT_PS = re.compile(r"^PS [^>]*>$")
+
+
+def _clear_key(prompt: str) -> str:
+    """Key that empties the input line. PSReadLine's default (Windows) edit mode has no
+    ctrl-u (it types a literal ^U); Esc reverts the line there. In bash/zsh Esc starts a
+    Meta sequence and would swallow the next key, so it is used only at a PS prompt."""
+    return "\x1b" if PROMPT_PS.match(prompt) else "\x15"
 
 
 def _is_prompt(line: str) -> bool:
@@ -87,12 +148,10 @@ def _target_ws() -> tuple[str, int]:
             f"http://127.0.0.1:{PORT}/json/list", timeout=3))
     except OSError:
         raise RuntimeError(
-            f"Termius debug port {PORT} is not open. Start it with: "
-            f"osascript -e 'quit app \"Termius\"'; open -na Termius --args "
-            f"--remote-debugging-port={PORT}")
+            f"Termius debug port {PORT} is not open. Start it with: {_start_hint()}")
     # Refuse anything that is not Termius' own primary window.
     primary = sorted((t for t in targets
-                      if t.get("url", "").startswith(TERMIUS_ORIGIN)
+                      if _is_termius_url(t.get("url", ""))
                       and "type=primary" in t.get("url", "")),
                      key=lambda t: t["url"])
     if not primary:
@@ -208,10 +267,60 @@ async def _resolve(page: Page, session: str | None, strict: bool = False) -> dic
 
 # Fixed path, NOT tempfile.gettempdir(): KiroCrew gives every session its own
 # TMPDIR, so a TMPDIR-based lock dir would never be shared between sessions.
-LOCK_DIR = Path(os.environ.get("TERMIUS_LOCK_DIR", f"/tmp/termius-mcp-locks-{os.getuid()}"))
+# Windows: %LOCALAPPDATA% is per user and private to that user by its ACL.
+def _default_lock_dir() -> str:
+    if WINDOWS:
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return str(Path(base) / "termius-mcp-locks")
+    return f"/tmp/termius-mcp-locks-{os.getuid()}"
+
+
+LOCK_DIR = Path(os.environ.get("TERMIUS_LOCK_DIR") or _default_lock_dir())
 LOCK_WAIT = float(os.environ.get("TERMIUS_LOCK_WAIT", "5"))
 # run_command requires the screen to stay unchanged this long before it types.
 SETTLE = float(os.environ.get("TERMIUS_SETTLE", "0.3"))
+
+
+# ---------- cross-process file locks ----------------------------------------
+# Unix: flock. Windows: msvcrt.locking on byte 0 (LockFileEx underneath). Both are
+# released by the OS when the holding process dies, so a crash leaves no stale lock.
+
+def _try_lock(fd: int) -> bool:
+    """Take the exclusive lock on fd without waiting. False = someone else holds it."""
+    if WINDOWS:
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def _unlock(fd: int) -> None:
+    if WINDOWS:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _lock_blocking(fd: int) -> None:
+    if not WINDOWS:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    # msvcrt has no wait-forever mode (LK_LOCK gives up after 10 s): poll.
+    while not _try_lock(fd):
+        time.sleep(0.01)
+
+
+def _open_lock(name: str) -> int:
+    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
+    return os.open(LOCK_DIR / name, os.O_RDWR | os.O_CREAT, 0o600)
 
 
 @contextlib.asynccontextmanager
@@ -221,26 +330,21 @@ async def _tab_lock(s: dict):
     tab id, which the kernel releases even if the process dies mid-call. Wait briefly
     (a short send_key finishing), then refuse rather than queue behind a long command.
     Humans typing in Termius are not covered -- this only serialises MCP callers."""
-    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9_-]", "_", s["id"])
-    fd = os.open(LOCK_DIR / f"{safe}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fd = _open_lock(f"{safe}.lock")
     try:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + LOCK_WAIT
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if loop.time() >= deadline:
-                    raise RuntimeError(f"session {s['name']} is busy with another input call "
-                                       "(run_command / send_key / send_text); nothing was sent. "
-                                       "Check with read_terminal and retry.") from None
-                await asyncio.sleep(0.1)
+        while not _try_lock(fd):
+            if loop.time() >= deadline:
+                raise RuntimeError(f"session {s['name']} is busy with another input call "
+                                   "(run_command / send_key / send_text); nothing was sent. "
+                                   "Check with read_terminal and retry.")
+            await asyncio.sleep(0.1)
         try:
             yield
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            _unlock(fd)
     finally:
         os.close(fd)
 
@@ -257,18 +361,19 @@ async def _tab_lock(s: dict):
 CLAIM_IDLE = int(os.environ.get("TERMIUS_CLAIM_IDLE", "900"))
 OWNER = {"pid": os.getpid(), "token": uuid.uuid4().hex,
          # The per-session scratch dir is the only human-recognisable session handle here.
-         "session": Path(os.environ.get("TMPDIR", "?").rstrip("/")).name}
+         "session": Path(os.environ.get("TMPDIR", "?").rstrip("/\\")).name}
 
 
 @contextlib.contextmanager
 def _claims_mutex():
-    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
-    fd = os.open(LOCK_DIR / "claims.mutex", os.O_RDWR | os.O_CREAT, 0o600)
+    fd = _open_lock("claims.mutex")
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)      # held for a file read/write only
-        yield
+        _lock_blocking(fd)                  # held for a file read/write only
+        try:
+            yield
+        finally:
+            _unlock(fd)
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
 
 
@@ -276,7 +381,32 @@ def _claim_path(tab_id: str) -> Path:
     return LOCK_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tab_id) + ".claim")
 
 
+if WINDOWS:
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _k32.OpenProcess.restype = wintypes.HANDLE
+    _k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    _k32.GetExitCodeProcess.restype = wintypes.BOOL
+    _k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _k32.CloseHandle.restype = wintypes.BOOL
+
+
 def _alive(pid: int) -> bool:
+    if WINDOWS:
+        # NOT os.kill(pid, 0): on Windows that calls TerminateProcess and would kill
+        # the claim's owner. Ask for the exit code instead.
+        if pid <= 0:
+            return False
+        h = _k32.OpenProcess(0x1000, False, pid)    # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ctypes.get_last_error() == 5     # access denied: exists, not ours
+        try:
+            code = wintypes.DWORD()
+            if not _k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return True
+            return code.value == 259                # STILL_ACTIVE
+        finally:
+            _k32.CloseHandle(h)
     try:
         os.kill(pid, 0)
         return True
@@ -297,12 +427,26 @@ def _read_claim(tab_id: str) -> dict | None:
     return c
 
 
+def _replace(src: Path, dst: Path) -> None:
+    """os.replace, retried on Windows, where it fails while another process has dst open
+    for a read that is not under the claims mutex (e.g. _read_opened)."""
+    for _ in range(50):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if not WINDOWS:
+                raise
+            time.sleep(0.02)
+    os.replace(src, dst)
+
+
 def _write_claim(tab_id: str, since: float | None = None) -> None:
     now = time.time()
     p = _claim_path(tab_id)
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps({**OWNER, "since": since or now, "last": now}))
-    os.replace(tmp, p)
+    _replace(tmp, p)
 
 
 def _opened_path(tab_id: str) -> Path:
@@ -317,7 +461,7 @@ def _mark_opened(tab_id: str) -> None:
     tmp = p.with_suffix(".otmp")
     tmp.write_text(json.dumps({"session": OWNER["session"], "token": OWNER["token"],
                                "pid": OWNER["pid"], "at": time.time()}))
-    os.replace(tmp, p)
+    _replace(tmp, p)
 
 
 def _read_opened(tab_id: str) -> dict | None:
@@ -398,24 +542,19 @@ def _hostkey_mode() -> str:
 async def _connect_lock():
     """One connect at a time across all MCP processes: the new tab is found by diffing
     the tab list, so two simultaneous connects could each take the other's tab."""
-    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
-    fd = os.open(LOCK_DIR / "connect.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fd = _open_lock("connect.lock")
     try:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 30
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if loop.time() >= deadline:
-                    raise RuntimeError("another connect_host call is in progress; "
-                                       "nothing was opened. Retry shortly.") from None
-                await asyncio.sleep(0.2)
+        while not _try_lock(fd):
+            if loop.time() >= deadline:
+                raise RuntimeError("another connect_host call is in progress; "
+                                   "nothing was opened. Retry shortly.")
+            await asyncio.sleep(0.2)
         try:
             yield
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            _unlock(fd)
     finally:
         os.close(fd)
 
@@ -652,7 +791,8 @@ async def send_text(text: str, session: str | None = None) -> str:
 @mcp.tool(annotations=TYPE)
 async def send_key(key: str, session: str | None = None) -> str:
     """Send one control key: enter, tab, esc, backspace, ctrl-c, ctrl-d, ctrl-u, ctrl-l,
-    ctrl-z, ctrl-r, up, down, left, right, q, y, n. Note 'enter' submits whatever is typed."""
+    ctrl-z, ctrl-r, up, down, left, right, q, y, n. Note 'enter' submits whatever is typed.
+    To clear a typed line: ctrl-u in bash/zsh, esc in Windows PowerShell (no ctrl-u there)."""
     seq = KEYS.get(key.lower())
     if seq is None:
         raise ValueError(f"unknown key {key!r}; one of: {', '.join(KEYS)}")
@@ -679,7 +819,8 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int):
     if not _at_prompt(before):
         raise RuntimeError("cursor is not at a shell prompt (a command is still running, "
                            "or text is already typed). Check with read_terminal; use "
-                           "send_key('ctrl-c') to interrupt or ctrl-u to clear the line.")
+                           "send_key('ctrl-c') to interrupt, or clear the line with "
+                           "ctrl-u (esc in PowerShell).")
     await asyncio.sleep(SETTLE)
     again = await p.call("read", s["id"])
     if again["lines"] != before["lines"] or again["cursor_row"] != before["cursor_row"] \
@@ -702,8 +843,14 @@ async def _run_locked(p: Page, s: dict, command: str, timeout: int):
             break
         prev = cur
     if echo_end is None:
-        await p.call("input", s["id"], "\x15")      # ctrl-u: leave the line empty
-        raise RuntimeError("typed command never settled on screen; line cleared, nothing ran")
+        await p.call("input", s["id"], _clear_key(prompt))     # leave the line empty
+        await asyncio.sleep(0.3)
+        after = await p.call("read", s["id"])
+        if ANSI.sub("", after["prompt_line"]).rstrip() == prompt:
+            raise RuntimeError("typed command never settled on screen; line cleared, nothing ran")
+        raise RuntimeError("typed command never settled on screen and the line could NOT be "
+                           "cleared: the text is still typed but nothing ran. Do not send "
+                           "enter; check with read_terminal.")
     await p.call("input", s["id"], "\r")
     start = echo_end + 1
     status, last, stable = "timeout", None, 0
@@ -748,7 +895,14 @@ async def run_command(command: str, session: str | None = None, timeout: int = 3
 
     body = list(last or [])
     if status == "done" and body:
-        body = body[:-1]            # drop the fresh prompt
+        tail = body[-1]
+        # Windows local tabs (ConPTY): an output line exactly as wide as the terminal looks
+        # wrapped, so the fresh prompt arrives glued to it. Keep the output part.
+        if (WINDOWS and s.get("protocol") == "local" and tail != prompt
+                and len(prompt) > 2 and tail.endswith(prompt)):
+            body[-1] = tail[:-len(prompt)]
+        else:
+            body = body[:-1]        # drop the fresh prompt
     header = f"[{s['name']}] $ {command}"
     if status != "done":
         header += f"\n[status: {status} — the command has NOT necessarily finished]"

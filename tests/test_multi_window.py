@@ -54,6 +54,58 @@ def test_foreign_page_on_the_port_is_ignored(monkeypatch):
         server._target_ws()
 
 
+def test_windows_file_url_is_encoded_like_chromium():
+    assert server._file_url(r"C:\Program Files\Termius\resources\app.asar") == \
+        "file:///C:/Program%20Files/Termius/resources/app.asar/"
+    assert server._file_url(r"C:\Users\joão\AppData\Local\Programs\Termius") == \
+        "file:///C:/Users/jo%C3%A3o/AppData/Local/Programs/Termius/"
+
+
+WIN_URL = ("file:///C:/Users/u/AppData/Local/Programs/Termius/resources/app.asar/"
+           "ui-process/src/ui-process/main.html?type=primary&id=3")
+
+
+def _as_windows(monkeypatch, local="C:\\Users\\u\\AppData\\Local"):
+    monkeypatch.setattr(server, "WINDOWS", True)
+    monkeypatch.delenv("TERMIUS_ORIGIN", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", local)
+    monkeypatch.setenv("ProgramFiles", "C:\\Program Files")
+    monkeypatch.setattr(server, "TERMIUS_ORIGINS", server._termius_origins())
+
+
+def test_windows_per_user_install_is_recognised(monkeypatch):
+    _as_windows(monkeypatch)
+    serve(monkeypatch, [{"url": WIN_URL, "webSocketDebuggerUrl": "ws://x/1"},
+                        {"url": WIN_URL.replace("ui-process/main.html?type=primary",
+                                                "settings-process/main.html?type=preferences"),
+                         "webSocketDebuggerUrl": "ws://x/2"}])
+    assert server._target_ws() == ("ws://x/1", 1)
+
+
+def test_windows_match_ignores_path_case(monkeypatch):
+    _as_windows(monkeypatch, local="c:\\users\\U\\appdata\\local")
+    assert server._is_termius_url(WIN_URL)
+
+
+def test_windows_machine_wide_install_is_recognised(monkeypatch):
+    _as_windows(monkeypatch)
+    assert server._is_termius_url("file:///C:/Program%20Files/Termius/resources/app.asar/"
+                                  "ui-process/src/ui-process/main.html?type=primary&id=1")
+
+
+def test_windows_other_electron_app_is_refused(monkeypatch):
+    _as_windows(monkeypatch)
+    assert not server._is_termius_url(
+        "file:///C:/Users/u/AppData/Local/Programs/Other/resources/app.asar/main.html?type=primary")
+    assert not server._is_termius_url(
+        "file:///C:/Users/u/AppData/Local/Programs/TermiusEvil/resources/app.asar/x?type=primary")
+
+
+def test_origin_override(monkeypatch):
+    monkeypatch.setenv("TERMIUS_ORIGIN", "file:///D:/Apps/Termius/resources/app.asar/")
+    assert server._termius_origins() == ("file:///D:/Apps/Termius/resources/app.asar/",)
+
+
 def test_closed_port_gives_actionable_error(monkeypatch):
     def boom(*a, **k):
         raise OSError("refused")

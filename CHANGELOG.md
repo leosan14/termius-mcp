@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Windows support (verified on Windows 11 with Termius 10.4.1, local tab in Windows PowerShell 5.1):
+  - Cross-process locks use `msvcrt.locking` on Windows, `flock` elsewhere.
+  - Claim-owner liveness uses `OpenProcess`/`GetExitCodeProcess` on Windows. `os.kill(pid, 0)`
+    would have terminated the owner there.
+  - Termius' pages are recognised under `%LOCALAPPDATA%\Programs\Termius` and
+    `%ProgramFiles%\Termius` (case-insensitive, percent-encoded like Chromium). New
+    `TERMIUS_ORIGIN` overrides the prefix.
+  - Default lock directory `%LOCALAPPDATA%\termius-mcp-locks`.
+  - The "port not open" error shows the Windows start command.
+- `bridge.js` rebuilds row wrapping for local tabs under ConPTY (`windowsPty`), where Termius'
+  xterm leaves `isWrapped` false; `run_command` keeps an output line glued to the fresh prompt.
+- `tests/smoke_live.py` takes a shell argument (`posix` / `powershell`) and checks that the
+  line-clear key works.
+
+### Fixed
+- When the echo never settles, `run_command` clears the line with Esc at a PowerShell prompt
+  (PSReadLine has no ctrl-u) and reports when the line could not be verified as cleared.
+- `bridge.js` is read as UTF-8 regardless of the system code page.
+
 ## 0.3.0 - 2026-10-13
 
 ### Changed

@@ -166,6 +166,89 @@ def test_run_command_does_not_call_a_stalled_progress_line_done(bridge, term):
     assert out.splitlines()[-2:] == ["Downloading... 45%", "finished"]
 
 
+def test_clear_key_is_esc_only_at_a_powershell_prompt():
+    assert server._clear_key("PS C:\\Users\\me>") == "\x1b"
+    assert server._clear_key("PS D:\\dev\\termius-mcp>") == "\x1b"
+    for prompt in ("me@box %", "deploy@web-1 $", "root@h:~#", "➜  ~", "C:\\Users\\me>"):
+        assert server._clear_key(prompt) == "\x15", prompt
+
+
+def _echo_never_settles(term, clears_on):
+    """Typed text keeps changing on screen until `clears_on` arrives (None = never)."""
+    orig_input = term.input
+
+    def inp(data):
+        if data in ("\x15", "\x1b"):
+            term.sent.append(data)
+            if data == clears_on:
+                term.lines[-1] = term.prompt + " "
+            elif data == "\x15":
+                term.lines[-1] += "^U"            # what PSReadLine's Windows mode does
+        else:
+            orig_input(data)
+    term.input = inp
+
+    def jitter(t):
+        if t.lines[-1] != t.prompt + " ":
+            t.lines[-1] += "~"
+    term.on_read = jitter
+
+
+def test_unsettled_echo_is_cleared_with_ctrl_u_in_bash(bridge, term):
+    _echo_never_settles(term, "\x15")
+    claim()
+    with pytest.raises(RuntimeError, match="line cleared, nothing ran"):
+        run(server.run_command("echo hi", LOCAL))
+    assert term.sent[-1] == "\x15" and "\r" not in term.sent
+
+
+def test_unsettled_echo_is_cleared_with_esc_in_powershell(bridge, term):
+    term.prompt = "PS C:\\Users\\me>"
+    term.lines = [term.prompt + " "]
+    _echo_never_settles(term, "\x1b")
+    claim()
+    with pytest.raises(RuntimeError, match="line cleared, nothing ran"):
+        run(server.run_command("echo hi", LOCAL))
+    assert term.sent[-1] == "\x1b" and "\x15" not in term.sent and "\r" not in term.sent
+
+
+def test_unsettled_echo_that_cannot_be_cleared_is_reported_not_claimed_clean(bridge, term):
+    _echo_never_settles(term, None)
+    claim()
+    with pytest.raises(RuntimeError, match="could NOT be cleared"):
+        run(server.run_command("echo hi", LOCAL))
+    assert "\r" not in term.sent
+
+
+def test_run_command_works_at_a_powershell_prompt(bridge, term):
+    term.prompt = "PS C:\\Users\\me>"
+    term.lines = [term.prompt + " "]
+    term.outputs["echo hi"] = ["hi"]
+    claim()
+    out = run(server.run_command("echo hi", LOCAL))
+    assert "status:" not in out and out.splitlines()[-1] == "hi"
+
+
+def test_windows_output_glued_to_the_prompt_is_kept(bridge, term, monkeypatch):
+    """ConPTY: an output line exactly `cols` wide is joined with the prompt that follows."""
+    monkeypatch.setattr(server, "WINDOWS", True)
+    term.prompt = "PS C:\\Users\\me>"
+    term.lines = [term.prompt + " "]
+    orig_input = term.input
+
+    def inp(data):
+        if data == "\r":
+            term.sent.append(data)
+            # the output row and the fresh prompt come back as ONE logical line
+            term.lines.append("x" * 40 + term.prompt + " ")
+        else:
+            orig_input(data)
+    term.input = inp
+    claim()
+    out = run(server.run_command("wide", LOCAL))
+    assert out.splitlines()[-1] == "x" * 40
+
+
 def test_run_command_refuses_when_text_is_already_typed(bridge, term):
     term.lines[-1] = "me@box % rm -rf /tm"
     claim()

@@ -113,22 +113,59 @@
     return store.getState();
   };
 
+  // Windows: ConPTY re-sends wrapped output as hard line breaks, and Termius' xterm
+  // leaves isWrapped false on every row. Rebuild it the way xterm's own windowsMode
+  // did: a row continues the one above when that row is filled to the last column
+  // with a non-blank char. Plus the case that rule misses: a double-width char that did
+  // not fit leaves the last column empty and starts the next row.
+  // Cost of the guess: a line of output exactly `cols` wide is joined to the next one.
+  // Only local tabs go through ConPTY; SSH tabs get real wrap flags from the stream.
+  const conpty = (t, local) => !!(local && t && t.options && t.options.windowsPty);
+  const isLocal = id => {
+    try {
+      const s = (state().terminal.all || {})[id];
+      return !!s && s.connectionProtocol === 'local';
+    } catch (e) { return false; }
+  };
+  const filled = c => !!c && (c.getWidth() === 0 || (c.getChars() !== '' && c.getChars() !== ' '));
+  const conptyWrap = (b, i, cols) => {
+    const prev = i > 0 ? b.getLine(i - 1) : null;
+    const ln = b.getLine(i);
+    if (!prev || !ln || !cols || cols < 2) return false;
+    const last = prev.getCell(cols - 1);
+    if (last && last.getChars() !== '' && last.getChars() !== ' ') return true;
+    const first = ln.getCell(0);
+    return !!(last && last.getChars() === '' && last.getWidth() === 1
+              && filled(prev.getCell(cols - 2)) && first && first.getWidth() === 2);
+  };
+  // wrapped(i) = row i continues row i-1.
+  const wrapper = (t, local) => {
+    const b = t.buffer.active;
+    const win = conpty(t, local);
+    return i => {
+      const ln = b.getLine(i);
+      return !!(ln && (ln.isWrapped || (win && conptyWrap(b, i, t.cols))));
+    };
+  };
+
   // Join soft-wrapped rows back into one line. A row that continues on the next
   // keeps its trailing spaces (they are real text), except the single blank cell
   // xterm leaves when a double-width char did not fit at the end of the row.
-  const logical = (b, start, end) => {
+  const logical = (t, start, end, local) => {
+    const b = t.buffer.active;
+    const wrapped = wrapper(t, local);
     const out = [];
     for (let i = start; i < end; i++) {
       const ln = b.getLine(i);
       if (!ln) { out.push(''); continue; }
       const next = i + 1 < end ? b.getLine(i + 1) : null;
-      const cont = !!(next && next.isWrapped);
+      const cont = !!next && wrapped(i + 1);
       let txt = ln.translateToString(!cont);
       const last = cont && ln.length ? ln.getCell(ln.length - 1) : null;
       // width 1 + no chars = the skipped cell; width 0 is the right half of a wide char.
       if (last && last.getWidth() === 1 && last.getChars() === ''
           && next.getCell(0) && next.getCell(0).getWidth() === 2) txt = txt.slice(0, -1);
-      if (ln.isWrapped && out.length) out[out.length - 1] += txt;
+      if (wrapped(i) && out.length) out[out.length - 1] += txt;
       else out.push(txt);
     }
     return out;
@@ -226,18 +263,21 @@
     read(id, from) {
       const a = api(id);
       if (!a) throw new Error('terminal not found in Termius (neither mediator pool nor DOM) — switch to its tab once');
-      const b = a.terminal.buffer.active;
+      const t = a.terminal;
+      const b = t.buffer.active;
+      const local = isLocal(id);
+      const wrapped = wrapper(t, local);
       let start = from == null ? b.baseY : Math.max(0, from);
-      while (start > 0 && b.getLine(start) && b.getLine(start).isWrapped) start--;
+      while (start > 0 && wrapped(start)) start--;
       let pr = b.baseY + b.cursorY;
-      while (pr > 0 && b.getLine(pr) && b.getLine(pr).isWrapped) pr--;
+      while (pr > 0 && wrapped(pr)) pr--;
       // Text on the cursor row up to the cursor. A real shell prompt leaves the cursor
       // just after "<symbol> "; a program's progress line ("45%") does not.
       const curRow = b.getLine(b.baseY + b.cursorY);
       return {
-        lines: logical(b, start, b.length),
+        lines: logical(t, start, b.length, local),
         prompt_row: pr,
-        prompt_line: logical(b, pr, b.length)[0] || '',
+        prompt_line: logical(t, pr, b.length, local)[0] || '',
         cursor_row: b.baseY + b.cursorY,
         cursor_x: b.cursorX,
         before_cursor: curRow ? curRow.translateToString(false, 0, b.cursorX) : '',
@@ -249,7 +289,7 @@
       const a = api(id);
       if (!a) throw new Error('terminal not found in Termius (neither mediator pool nor DOM) — switch to its tab once');
       const b = a.terminal.buffer.active;
-      return { lines: logical(b, 0, b.length) };
+      return { lines: logical(a.terminal, 0, b.length, isLocal(id)) };
     },
 
     // Open a SAVED host (exact label, case-insensitive, must be unique) in a new tab of

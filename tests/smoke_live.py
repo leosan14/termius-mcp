@@ -5,11 +5,12 @@
 # ///
 """Manual smoke test against a REAL Termius (not collected by pytest).
 
-    uv run --script tests/smoke_live.py ["Local Terminal"]
+    uv run --script tests/smoke_live.py ["Local Terminal"] [posix|powershell]
 
-Needs Termius running with --remote-debugging-port=9222 and a LOCAL tab open.
-It refuses to type into anything that is not a local tab, so it cannot touch a
-remote host. It types a few harmless `echo` commands into that tab.
+Needs Termius running with --remote-debugging-port=9222 (or TERMIUS_CDP_PORT) and a
+LOCAL tab open. It refuses to type into anything that is not a local tab, so it cannot
+touch a remote host. It types a few harmless `echo` commands into that tab.
+The shell defaults to powershell on Windows and posix (bash/zsh) elsewhere.
 """
 import asyncio
 import sys
@@ -18,7 +19,23 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import server  # noqa: E402
 
+sys.stdout.reconfigure(encoding="utf-8")       # Windows consoles default to a legacy code page
 NAME = sys.argv[1] if len(sys.argv) > 1 else "Local Terminal"
+SHELL = sys.argv[2] if len(sys.argv) > 2 else ("powershell" if sys.platform == "win32" else "posix")
+if SHELL == "powershell":
+    CMD_PROGRESS = "[Console]::Write('Downloading... 45%'); Start-Sleep 8"
+    CLEAR = "esc"
+    # Windows PowerShell 5.1 itself turns characters outside the BMP (emoji) into U+FFFD,
+    # in its own echo as well, so the emoji is left out of the PowerShell variant.
+    CMD_MATH = 'echo "中文 $(6*7) rc=0"'
+    WANT_MATH = "中文 42 rc=0"
+elif SHELL == "posix":
+    CMD_MATH = "echo 中文🚀 $((6*7)) rc=$?"
+    CMD_PROGRESS = "printf 'Downloading... 45%%'; sleep 8"
+    CLEAR = "ctrl-u"
+    WANT_MATH = "中文🚀 42 rc=0"
+else:
+    sys.exit(f"unknown shell {SHELL!r}: posix or powershell")
 results = []
 
 
@@ -54,8 +71,8 @@ async def main():
     check("refused command was not typed", "SMOKE-NOCLAIM" not in screen)
 
     await server.claim_terminal(NAME)
-    out = await server.run_command("echo 中文🚀 $((6*7)) rc=$?", NAME)
-    check("run_command returns exact output (CJK, emoji, arithmetic)", out.endswith("中文🚀 42 rc=0"), out)
+    out = await server.run_command(CMD_MATH, NAME)
+    check("run_command returns exact output (CJK, emoji, arithmetic)", out.endswith(WANT_MATH), out)
 
     wide = "中" * 130
     out = await server.run_command(f"echo {wide}", NAME)
@@ -71,10 +88,12 @@ async def main():
     await server.send_text("echo SMOKE-PENDING", NAME)       # leaves text on the line
     r = await refused(server.run_command("echo SMOKE-SECOND", NAME))
     check("run_command refuses when text is already on the prompt line", r is not None and "prompt" in r, r)
-    await server.send_key("ctrl-u", NAME)
+    await server.send_key(CLEAR, NAME)
+    screen = await server.read_terminal(NAME, lines=1)
+    check(f"send_key({CLEAR!r}) clears the typed line", "SMOKE-PENDING" not in screen, screen)
 
     # A running program whose last line ends in "%" must not pass as a prompt.
-    out = await server.run_command("printf 'Downloading... 45%%'; sleep 8", NAME, timeout=2)
+    out = await server.run_command(CMD_PROGRESS, NAME, timeout=2)
     check("long command reports it has not finished", "status: timeout" in out, out)
     r = await refused(server.run_command("echo SMOKE-INTO-RUNNING", NAME))
     check("run_command refuses while a progress line is on the cursor row", r is not None, r)

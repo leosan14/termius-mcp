@@ -171,6 +171,79 @@ test('the second half of a wide char (width 0, empty) is not mistaken for a skip
   assert.deepEqual(plain(kc.read('a').lines), ['中文']);
 });
 
+// ---- Windows ConPTY: wraps arrive as hard line breaks, isWrapped stays false ----
+const conptyTerm = (rows, cols, cursorY = rows.length - 1, cursorX = 0) =>
+  Object.assign(fakeTerminal(rows, cursorY, cursorX), { cols, options: { windowsPty: { backend: 'conpty' } } });
+const wide = ch => [cell(ch, 2), cell('', 0)];
+// cols 5: 中文 fill cells 0-3, cell 4 is the skipped cell; 国 did not fit
+const fullWideRow = () => row([...wide('中'), ...wide('文'), cell('')]);
+
+test('conpty: a row full of wide chars continues on the next row although isWrapped is false', () => {
+  const r2 = row([...wide('国'), cell('a'), cell(''), cell('')]);
+  const kc = load({ terminals: { a: conptyTerm([fullWideRow(), r2], 5) }, sessions: [SESSION('a')] });
+  assert.deepEqual(plain(kc.read('a').lines), ['中文国a']);
+  assert.deepEqual(plain(kc.scrollback('a').lines), ['中文国a']);
+});
+
+test('conpty: the prompt row is found across a wide-char wrap', () => {
+  const r2 = row([...wide('国'), cell(' '), cell(''), cell('')]);
+  const kc = load({ terminals: { a: conptyTerm([text('x'), fullWideRow(), r2], 5, 2, 3) }, sessions: [SESSION('a')] });
+  const r = kc.read('a', 2);
+  assert.equal(r.prompt_row, 1);
+  assert.deepEqual(plain(r.lines), ['中文国']);
+});
+
+test('conpty: an ASCII row filled to the last column continues on the next row', () => {
+  const kc = load({ terminals: { a: conptyTerm([text('abcde'), text('fg'), text('$ ')], 5) }, sessions: [SESSION('a')] });
+  assert.deepEqual(plain(kc.read('a').lines), ['abcdefg', '$']);
+});
+
+test('conpty: narrow char before the skipped cell, wide char on the next row (中a中a|中)', () => {
+  // cols 6: 中(2) a(1) 中(2) = 5 cells, cell 5 is the skipped cell
+  const r1 = row([...wide('中'), cell('a'), ...wide('中'), cell('')]);
+  const r2 = row([...wide('文'), cell('z'), cell(''), cell(''), cell('')]);
+  const kc = load({ terminals: { a: conptyTerm([r1, r2], 6) }, sessions: [SESSION('a')] });
+  assert.deepEqual(plain(kc.read('a').lines), ['中a中文z']);
+  const r1b = row([cell('x'), ...wide('中'), cell('a'), cell('b'), cell('')]);
+  const kc2 = load({ terminals: { a: conptyTerm([r1b, r2], 6) }, sessions: [SESSION('a')] });
+  assert.deepEqual(plain(kc2.read('a').lines), ['x中ab文z']);
+});
+
+test('conpty: a row whose last column is a space is not treated as wrapped', () => {
+  const kc = load({ terminals: { a: conptyTerm([text('abcd '), text('next')], 5) }, sessions: [SESSION('a')] });
+  assert.deepEqual(plain(kc.read('a').lines), ['abcd', 'next']);
+});
+
+test('conpty: a short row is not joined to a next row that starts with a wide char', () => {
+  const r1 = row([cell('a'), cell('b'), cell(''), cell(''), cell('')]);
+  const r2 = row([...wide('国'), cell(''), cell(''), cell('')]);
+  const kc = load({ terminals: { a: conptyTerm([r1, r2], 5) }, sessions: [SESSION('a')] });
+  assert.deepEqual(plain(kc.read('a').lines), ['ab', '国']);
+});
+
+test('conpty: a full wide row followed by an ASCII row is not joined', () => {
+  const r2 = row([cell('$'), cell(' '), cell(''), cell(''), cell('')]);
+  const kc = load({ terminals: { a: conptyTerm([fullWideRow(), r2], 5) }, sessions: [SESSION('a')] });
+  assert.deepEqual(plain(kc.read('a').lines), ['中文', '$']);
+});
+
+test('conpty heuristics apply to local tabs only; SSH tabs keep the real wrap flags', () => {
+  const t = conptyTerm([text('abcde'), text('fg')], 5);
+  const kc = load({ terminals: { a: t }, sessions: [SESSION('a', { connectionProtocol: 'ssh' })] });
+  assert.deepEqual(plain(kc.read('a').lines), ['abcde', 'fg']);
+  assert.deepEqual(plain(kc.scrollback('a').lines), ['abcde', 'fg']);
+});
+
+test('without windowsPty the conpty heuristics are off (macOS / Linux behaviour unchanged)', () => {
+  const r2 = row([...wide('国'), cell('a'), cell(''), cell('')]);
+  const t = Object.assign(fakeTerminal([fullWideRow(), r2]), { cols: 5 });
+  const kc = load({ terminals: { a: t }, sessions: [SESSION('a')] });
+  assert.deepEqual(plain(kc.read('a').lines), ['中文', '国a']);
+  const t2 = Object.assign(fakeTerminal([text('abcde'), text('fg')]), { cols: 5 });
+  const kc2 = load({ terminals: { a: t2 }, sessions: [SESSION('a')] });
+  assert.deepEqual(plain(kc2.read('a').lines), ['abcde', 'fg']);
+});
+
 test('read(id, from) starts at the given row and reports the cursor line', () => {
   const t = fakeTerminal([text('old'), text('$ ls'), text('out'), text('$ ')], 3);
   const kc = load({ terminals: { a: t }, sessions: [SESSION('a')] });
